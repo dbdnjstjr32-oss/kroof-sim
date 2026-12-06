@@ -1,6 +1,6 @@
 // ui.js — control rail (#controls), HUD overlay (#hud) and results dashboard (#dashboard).
 // Pure helpers are exported at the top so Node tests can validate calculations without a browser DOM.
-import { chartsAvailable, readTheme, createTempChart, withAlpha } from './charts.js';
+import { chartsAvailable, readTheme, createTempChart } from './charts.js';
 import * as CFG from '../config.js';
 
 export const DASH = '—';
@@ -83,7 +83,7 @@ function getSummaries(entry) {
  *   3) 일일 지붕 열유입량 (kWh, 냉방 OFF)
  *   4) 일일 냉방부하 (kWh, 냉방 ON 08:00~18:00) & A안 대비 절감률 (%)
  */
-export function computeKpis({ sel, thermal, setpoint = 26, cpBase = null }) {
+export function computeKpis({ sel, thermal, setpoint = 26 }) {
   const { off: sOff, on: sOn } = getSummaries(thermal?.[sel]);
   const { off: bOff, on: bOn } = getSummaries(thermal?.A);
   const isBase = sel === 'A';
@@ -94,13 +94,13 @@ export function computeKpis({ sel, thermal, setpoint = 26, cpBase = null }) {
   const dHeat = !isBase && sOff && bOff ? pctChange(sOff.roofHeatKWh, bOff.roofHeatKWh) : null;
   const sav = sOn && bOn ? computeCoolingSaving(bOn.coolingKWh, sOn.coolingKWh, isBase) : null;
 
-  // C′ with adjusted surface properties: second line against the original C′ (추가 수정 요청 §2)
-  const { off: cOff, on: cOn } = sel === 'Cp' && cpBase ? getSummaries(cpBase) : { off: null, on: null };
-  const vsCp = (d, digits, unit) => (isNum(d) ? { cmpText: `기존 C′안 대비 ${fmtSigned(d, digits)} ${unit}`, cmpTone: tone(d) } : {});
-  const cmpRoof = cOff && sOff ? vsCp(sOff.TroofBotMax - cOff.TroofBotMax, 1, '°C') : {};
-  const cmpTin = cOff && sOff ? vsCp(sOff.TinMax - cOff.TinMax, 1, '°C') : {};
-  const cmpHeat = cOff && sOff ? vsCp(pctChange(sOff.roofHeatKWh, cOff.roofHeatKWh), 1, '%') : {};
-  const cmpCool = cOn && sOn ? vsCp(sOn.coolingKWh - cOn.coolingKWh, 2, 'kWh') : {};
+  // C′안 second line: comparison against B안 (ACP 밀착형 천공 고정)
+  const { off: cmpOff, on: cmpOn } = sel === 'Cp' ? getSummaries(thermal?.B) : { off: null, on: null };
+  const vsB = (d, digits, unit) => (isNum(d) ? { cmpText: `B안 대비 ${fmtSigned(d, digits)} ${unit}`, cmpTone: tone(d) } : {});
+  const cmpRoof = cmpOff && sOff ? vsB(sOff.TroofBotMax - cmpOff.TroofBotMax, 1, '°C') : {};
+  const cmpTin = cmpOff && sOff ? vsB(sOff.TinMax - cmpOff.TinMax, 1, '°C') : {};
+  const cmpHeat = cmpOff && sOff ? vsB(pctChange(sOff.roofHeatKWh, cmpOff.roofHeatKWh), 1, '%') : {};
+  const cmpCool = cmpOn && sOn ? vsB(sOn.coolingKWh - cmpOn.coolingKWh, 2, 'kWh') : {};
 
   return [
     {
@@ -180,7 +180,7 @@ export function surfaceShort(s) {
 
 /**
  * Final comparison rows (A, B, C, C′). When C′'s surface properties are adjusted (results.cpAdjusted) the C′ row
- * is labelled with the new values and a reference row "C′안 – 기존 물성" (results.cpBase) follows it.
+ * is labelled with the new values while keeping the table strictly to the 4 designs.
  */
 export function buildCompareRows(config, results = {}) {
   const ids = config.ALL_IDS || ['A', 'B', 'C', 'Cp'];
@@ -193,14 +193,9 @@ export function buildCompareRows(config, results = {}) {
     const d = getD(id) || {};
     const row = { id, selId: id, short: shortName(id), name: d.fullName || d.name || id, color: d.color, cells: metricCells(th[id], baseOn, id === 'A') };
     rows.push(row);
-    if (id === 'Cp' && results.cpAdjusted && results.cpBase) {
+    if (id === 'Cp' && results.cpAdjusted) {
       row.name = `${row.name} (조정: ${surfaceShort(results.cpSurface)})`;
       row.adjusted = true;
-      rows.push({
-        id: 'CpBase', selId: 'Cp', ref: true, short: 'C′안 기존',
-        name: `C′안 – 기존 물성 (${surfaceShort(config.CP_SURFACE_DEFAULT || { rhoSolar: 0.75, epsBottom: 0.28 })})`,
-        color: d.color, cells: metricCells(results.cpBase, baseOn, false),
-      });
     }
   }
   markBest(rows, COMPARE_COLUMNS);
@@ -296,27 +291,25 @@ const xy = (hours, arr) => hours.map((h, i) => ({ x: h, y: isNum(arr?.[i]) ? arr
  * Compares A, B, C, C′ simultaneously + ambient air temperature.
  * Automatically switches between AC OFF and AC ON curves based on `acOn`.
  */
-export const CP_BASE_SERIES_ALPHA = 0.45;
-
-export function buildTempSeries(thermal, { design = 'C', acOn = false, viewTab = 'both', visible = {}, cpBase = null } = {}, config = {}) {
+export function buildTempSeries(thermal, { design = 'C', acOn = false, viewTab = 'both', visible = {} } = {}, config = {}) {
   const getD = (id) => (typeof config.getDesign === 'function' ? config.getDesign(id) : (id === 'A' ? config.BASELINE : config.DESIGNS?.[id])) || {};
   const all = config.ALL_IDS || ['A', 'B', 'C', 'Cp'];
   const branch = acOn ? 'on' : 'off';
   const out = [];
   let airSrc = null;
 
-  const push = (id, r, { label, color, emph, faint = false }) => {
+  const push = (id, r, { label, color, emph }) => {
     if (viewTab === 'roof' || viewTab === 'both') {
       out.push({
         id, key: `${id}:roof`, kind: 'roof', label: `${label} 지붕 강판 하면`,
-        color, order: emph ? 0 : 1, dash: [], width: emph ? 2.8 : faint ? 1.6 : 1.9,
+        color, order: emph ? 0 : 1, dash: [], width: emph ? 2.8 : 1.9,
         data: xy(r.hours, r.TroofBot || r.Troof),
       });
     }
     if (viewTab === 'indoor' || viewTab === 'both') {
       out.push({
         id, key: `${id}:indoor`, kind: 'indoor', label: `${label} 실내 공기`,
-        color, order: emph ? 0 : 1, dash: viewTab === 'both' ? [7, 4] : [], width: emph ? 2.4 : faint ? 1.5 : 1.7,
+        color, order: emph ? 0 : 1, dash: viewTab === 'both' ? [7, 4] : [], width: emph ? 2.4 : 1.7,
         data: xy(r.hours, r.Tin),
       });
     }
@@ -328,14 +321,6 @@ export function buildTempSeries(thermal, { design = 'C', acOn = false, viewTab =
     if (!r || !Array.isArray(r.hours)) continue;
     airSrc = airSrc || r;
     if (visible[id] !== false) push(id, r, { label: shortName(id), color: getD(id).color || null, emph: id === design });
-    // Original C′ next to the adjusted one (same colour, faded) for the before/after comparison
-    if (id === 'Cp' && cpBase && visible.CpBase !== false) {
-      const rb = cpBase[branch] || cpBase;
-      if (rb && Array.isArray(rb.hours)) {
-        const c = getD('Cp').color;
-        push('CpBase', rb, { label: 'C′안(기존 물성)', color: c ? withAlpha(c, CP_BASE_SERIES_ALPHA) : null, emph: false, faint: true });
-      }
-    }
   }
   if (visible.air !== false && airSrc) {
     out.push({
@@ -583,7 +568,7 @@ export function createUI({ state, set, config, legend, getState, scenario, desig
   let legendState = legend || null;
   let busy = false;
   let tempTab = 'both';
-  const visible = { A: true, B: true, C: true, Cp: true, CpBase: true, air: true };
+  const visible = { A: true, B: true, C: true, Cp: true, air: true };
 
   const binders = [];
   const lastEdit = new WeakMap();
@@ -1245,13 +1230,10 @@ export function createUI({ state, set, config, legend, getState, scenario, desig
     dash.acChartBtn = h('button', { type: 'button', class: 'btn btn-sm', id: 'btn-chart-ac', 'aria-pressed': 'false', text: '그래프: 냉방 OFF' });
     dash.acChartBtn.addEventListener('click', () => doSet({ interior: { acOn: !S().interior?.acOn } }));
 
-    const cpBaseColor = getD('Cp').color ? withAlpha(getD('Cp').color, CP_BASE_SERIES_ALPHA) : null;
-    const chipDefs = [];
-    for (const id of ALL) {
-      chipDefs.push([id, shortName(id), getD(id).color]);
-      if (id === 'Cp') chipDefs.push(['CpBase', 'C′안 기존 물성', cpBaseColor]);
-    }
-    chipDefs.push(['air', '외기온도', null]);
+    const chipDefs = [
+      ...ALL.map((id) => [id, shortName(id), getD(id).color]),
+      ['air', '외기온도', null],
+    ];
     const visWrap = h('div', { class: 'series-toggles', role: 'group', 'aria-label': '곡선 표시/숨김' },
       chipDefs.map(([k, label, col]) => {
         const chip = col ? `<span class="sw-chip" style="--c:${esc(col)}"></span>` : '';
@@ -1264,7 +1246,6 @@ export function createUI({ state, set, config, legend, getState, scenario, desig
           b.setAttribute('aria-pressed', String(visible[k]));
           renderTemp(S(), true);
         });
-        if (k === 'CpBase') { b.hidden = true; dash.cpBaseChip = b; }   // only while C′ is adjusted
         return b;
       }));
 
@@ -1414,7 +1395,7 @@ export function createUI({ state, set, config, legend, getState, scenario, desig
     if (id === 'Cp' && d.surfaceAdjusted && d.surface) {
       parts.push(h('p', { class: 'ov-adjust', id: 'ov-cp-adjust' },
         h('span', { class: 'pill warn', text: '물성값 조정 중' }),
-        h('span', { text: ` 상부 ρ ${fmtNum(d.surface.rhoSolar, 2)} (α ${fmtNum(1 - d.surface.rhoSolar, 2)}) · 하부 ε ${fmtNum(d.surface.epsBottom, 2)} — 기존 ${surfaceShort(CP_DEF)}` })));
+        h('span', { text: ` 상부 ρ ${fmtNum(d.surface.rhoSolar, 2)} (α ${fmtNum(1 - d.surface.rhoSolar, 2)}) · 하부 ε ${fmtNum(d.surface.epsBottom, 2)}` })));
     }
     if (d.description) parts.push(h('p', { class: 'ov-desc', text: d.description }));
     if (d.features && Array.isArray(d.features.items) && d.features.items.length) {
@@ -1443,7 +1424,6 @@ export function createUI({ state, set, config, legend, getState, scenario, desig
     if (!dash.kpi) return;
     const tiles = computeKpis({
       sel: st.design, thermal: results.thermal, setpoint: st.interior?.setpoint ?? 26,
-      cpBase: results.cpAdjusted ? results.cpBase : null,
     });
     dash.kpi.innerHTML = tiles.map((t) => {
       const val = t.empty ? '<span class="skel" aria-label="계산 중"></span>'
@@ -1485,19 +1465,13 @@ export function createUI({ state, set, config, legend, getState, scenario, desig
       dash.acChartBtn.textContent = acOn ? `그래프: 냉방 ON (${fmtPlain(st.interior?.setpoint ?? 26)}°C)` : '그래프: 냉방 OFF';
     }
 
-    const cpBase = results.cpAdjusted ? results.cpBase : null;
-    if (dash.cpBaseChip && dash.cpBaseChip.hidden === !!cpBase) dash.cpBaseChip.hidden = !cpBase;
-    const series = buildTempSeries(results.thermal, { design: st.design, acOn, viewTab: tempTab, visible, cpBase }, cfg);
+    const series = buildTempSeries(results.thermal, { design: st.design, acOn, viewTab: tempTab, visible }, cfg);
     const has = series.length > 0;
     dash.tempEmpty.hidden = has && chartsAvailable();
     if (has) dash.tempEmpty.textContent = '계산 중…';
 
     const ids = [...new Set(series.filter((s) => s.id !== 'air').map((s) => s.id))];
     dash.tempLegend.innerHTML = ids.map((id) => {
-      if (id === 'CpBase') {
-        const c = getD('Cp').color ? withAlpha(getD('Cp').color, CP_BASE_SERIES_ALPHA) : 'var(--ink-3)';
-        return `<span><span class="sw-chip" style="--c:${esc(c)}"></span>C′안 기존 물성 (${esc(surfaceShort(CP_DEF))})</span>`;
-      }
       const d = effD(id);
       const adj = id === 'Cp' && results.cpAdjusted ? ` (${surfaceShort(results.cpSurface)})` : '';
       return `<span class="${id === st.design ? 'lg-emph' : ''}"><span class="sw-chip" style="--c:${esc(d.color)}"></span>${esc(shortName(id))} ${esc(d.name)}${esc(adj)}</span>`;
@@ -1531,13 +1505,12 @@ export function createUI({ state, set, config, legend, getState, scenario, desig
         ].filter(Boolean).join(' ');
         return `<td${cls ? ` class="${cls}"` : ''}>${esc(cell.text)}</td>`;
       }).join('');
-      const rowCls = [sel ? 'is-sel' : '', r.ref ? 'is-ref' : ''].filter(Boolean).join(' ');
-      const chip = r.ref ? `--c:${esc(r.color)};opacity:${CP_BASE_SERIES_ALPHA + 0.15}` : `--c:${esc(r.color)}`;
+      const rowCls = sel ? 'is-sel' : '';
       return `<tr data-id="${esc(r.selId || r.id)}" tabindex="0" class="${rowCls}" aria-selected="${sel}">
-        <td><span class="id-cell"><span class="sw-chip" style="${chip}"></span>${esc(r.name)}</span></td>${cells}</tr>`;
+        <td><span class="id-cell"><span class="sw-chip" style="--c:${esc(r.color)}"></span>${esc(r.name)}</span></td>${cells}</tr>`;
     }).join('');
     if (dash.cmpNote) {
-      const adj = results.cpAdjusted ? ' C′안은 조정한 표면 물성값으로 계산되며, 바로 아래 행이 기존 물성값(ρ 0.75 · ε 0.28) 결과입니다.' : '';
+      const adj = results.cpAdjusted ? ' C′안은 조정한 표면 물성값으로 계산됩니다.' : '';
       dash.cmpNote.textContent = `냉방부하는 냉방기 소비전력이 아니라 08:00~18:00 동안 실내 설정온도(${fmtPlain(st.interior?.setpoint ?? 26)}°C)를 유지하기 위해 제거해야 하는 열에너지량(kWh)입니다. 강조된 셀은 동일 항목에서 가장 유리한 수치입니다.${adj}`;
     }
   }

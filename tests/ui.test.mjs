@@ -153,30 +153,26 @@ eq(fmtPlain(-0), '0', 'fmtPlain normalizes -0');
   eq(sRoof.length, 3, 'roof tab with A & air hidden returns B, C, Cp roof traces');
   ok(sRoof.every((s) => s.kind === 'roof'), 'all traces are roof');
 
-  // Adjusted C′: the original C′ curves are added (faded) for the before/after comparison
-  const sAdj = buildTempSeries(adjustedResults.thermal, { design: 'Cp', acOn: false, viewTab: 'both', visible: {}, cpBase: realThermal.Cp }, CFG);
-  eq(sAdj.length, 11, 'both tab with adjusted C′ adds original C′ roof + indoor traces (11)');
-  const baseRoof = sAdj.find((s) => s.key === 'CpBase:roof');
-  ok(baseRoof && baseRoof.color.startsWith('rgba(') && baseRoof.label.includes('기존 물성'), 'original C′ trace is faded and labelled');
-  ok(Math.max(...baseRoof.data.map((p) => p.y)) > Math.max(...sAdj.find((s) => s.key === 'Cp:roof').data.map((p) => p.y)),
-    'adjusted C′ (후보 5) runs cooler than the original C′');
-  eq(buildTempSeries(adjustedResults.thermal, { viewTab: 'roof', visible: { CpBase: false }, cpBase: realThermal.Cp }, CFG).some((s) => s.id === 'CpBase'), false,
-    'original C′ trace can be hidden');
+  // Adjusted C′: chart keeps only the 4 designs (A, B, C, Cp) + ambient air without adding an original C′ trace
+  const sAdj = buildTempSeries(adjustedResults.thermal, { design: 'Cp', acOn: false, viewTab: 'both', visible: {} }, CFG);
+  eq(sAdj.length, 9, 'both tab with adjusted C′ keeps 4 roof + 4 indoor + 1 air = 9 traces');
+  eq(sAdj.some((s) => s.id === 'CpBase'), false, 'no original C′ trace in chart series');
 }
 
-// C′ adjusted: compare table, KPI second line, sensitivity table (추가 수정 요청 2-4)
+// C′ adjusted: compare table (4 designs only), KPI second line (vs B), sensitivity table
 {
   const cmp = buildCompareRows(CFG, adjustedResults);
-  eq(cmp.rows.map((r) => r.id), ['A', 'B', 'C', 'Cp', 'CpBase'], 'adjusted C′ adds an "original C′" row after C′');
-  const rCp = cmp.rows.find((r) => r.id === 'Cp'), rBase = cmp.rows.find((r) => r.id === 'CpBase');
-  ok(rCp.name.includes('조정: ρ 0.85 · ε 0.20') && rBase.name.includes('기존 물성 (ρ 0.75 · ε 0.28)'), 'C′ rows labelled with their surface values');
-  eq([rBase.selId, rBase.ref], ['Cp', true], 'original C′ row selects C′ and is a reference row');
-  ok(rCp.cells.coolingKWh.v < rBase.cells.coolingKWh.v, 'adjusted C′ cooling load below the original');
+  eq(cmp.rows.map((r) => r.id), ['A', 'B', 'C', 'Cp'], 'adjusted C′ keeps strictly 4 rows (A, B, C, Cp)');
+  const rCp = cmp.rows.find((r) => r.id === 'Cp');
+  ok(rCp.name.includes('조정: ρ 0.85 · ε 0.20'), 'C′ row labelled with its adjusted surface values');
 
-  const k = computeKpis({ sel: 'Cp', thermal: adjustedResults.thermal, setpoint: 26, cpBase: realThermal.Cp });
-  ok(k.every((t) => t.cmpText && t.cmpText.startsWith('기존 C′안 대비 ')), 'C′ KPI tiles show the change vs the original C′');
-  ok(k.every((t) => t.cmpTone === 'good'), 'all four C′ KPIs improve with 후보 5');
-  ok(computeKpis({ sel: 'B', thermal: realThermal, cpBase: realThermal.Cp }).every((t) => !t.cmpText), 'no C′ comparison line on other designs');
+  const k = computeKpis({ sel: 'Cp', thermal: adjustedResults.thermal, setpoint: 26 });
+  ok(k.every((t) => t.cmpText && t.cmpText.startsWith('B안 대비 ')), 'C′ KPI tiles show the change vs B안');
+  ok(k.every((t) => t.cmpTone === 'good'), 'all four adjusted C′ (후보 5) KPIs improve over B안');
+  const kDefaultCp = computeKpis({ sel: 'Cp', thermal: realThermal, setpoint: 26 });
+  ok(kDefaultCp.every((t) => t.cmpText && t.cmpText.startsWith('B안 대비 ')), 'default C′ KPI tiles also show the change vs B안');
+  ok(computeKpis({ sel: 'B', thermal: realThermal }).every((t) => !t.cmpText), 'no B안 comparison line on B');
+  ok(computeKpis({ sel: 'C', thermal: realThermal }).every((t) => !t.cmpText), 'no second comparison line on C');
 
   const sens = buildSensitivityRows(CFG, adjustedResults);
   eq(sens.rows.map((r) => r.id), ['base', 'c1', 'c2', 'c3', 'c4', 'c5', 'c6'], 'sensitivity rows: 기존 + 후보 1~6');
@@ -197,7 +193,7 @@ eq(fmtPlain(-0), '0', 'fmtPlain normalizes -0');
   eq(surfaceShort({ rhoSolar: 0.89, epsBottom: 0.12 }), 'ρ 0.89 · ε 0.12', 'surfaceShort');
 
   const csv = buildCsv(cmp, { conditions: 'x', sensitivity: sens });
-  ok(csv.includes('C′안 표면 물성 민감도') && csv.includes('후보 6') && csv.includes('0.89,0.11,0.12') && csv.includes('C′안 – 기존 물성'), 'CSV includes the sensitivity table');
+  ok(csv.includes('C′안 표면 물성 민감도') && csv.includes('후보 6') && csv.includes('0.89,0.11,0.12') && csv.includes('기존 C′안') && !csv.includes('C′안 – 기존 물성'), 'CSV includes the sensitivity table without the removed compare row');
 }
 
 // B fastener concept section (추가 수정 요청 1-3 (2))
@@ -437,7 +433,7 @@ for (const id of [
   'cam-iso', 'cam-section', 'cam-top', 'cam-gap', 'cam-detail', 'cam-yard',
   'compare-table', 'spec-table', 'chart-temp', 'btn-chart-ac', 'tab-temp-both', 'tab-temp-roof', 'tab-temp-indoor',
   'tog-series-A', 'tog-series-Cp', 'tog-series-air', 'btn-install-2', 'btn-disassemble-2', 'btn-restore-2',
-  'ctl-cp-preset', 'ctl-cp-rho', 'ctl-cp-eps', 'btn-cp-reset', 'out-cp-alpha', 'sens-table', 'hud-fastener', 'tog-series-CpBase',
+  'ctl-cp-preset', 'ctl-cp-rho', 'ctl-cp-eps', 'btn-cp-reset', 'out-cp-alpha', 'sens-table', 'hud-fastener',
 ]) {
   ok($(id) !== null, `element #${id} exists`);
 }
@@ -557,9 +553,10 @@ ui.renderResults(adjustedResults);
 await settle();
 const sensHtml = $('sens-table').querySelector('tbody').innerHTML;
 ok(sensHtml.includes('data-cand="c6"') && sensHtml.includes('참고 · B안') && sensHtml.includes('class="dv"'), 'sensitivity table rendered with candidates, deltas and references');
-ok($('compare-table').querySelector('tbody').innerHTML.includes('기존 물성'), 'compare table shows the original C′ row while adjusted');
-ok($('kpi-grid').innerHTML.includes('기존 C′안 대비'), 'C′ KPI tiles show the change vs the original');
-eq($('tog-series-CpBase').hidden, false, 'original C′ chart toggle shown while adjusted');
+const cmpHtml = $('compare-table').querySelector('tbody').innerHTML;
+ok(!cmpHtml.includes('기존 물성') && cmpHtml.includes('조정: ρ 0.85 · ε 0.20'), 'compare table omits original C′ row while showing adjusted C′');
+ok($('kpi-grid').innerHTML.includes('B안 대비') && !$('kpi-grid').innerHTML.includes('기존 C′안 대비'), 'C′ KPI tiles show the change vs B안 instead of original C′');
+eq($('tog-series-CpBase'), null, 'original C′ chart toggle omitted');
 fire($('sens-table').querySelector('tbody'), 'click', { target: { closest: () => ({ dataset: { cand: 'c1' } }) } });
 await settle();
 eq([state.cpSurface.rhoSolar, state.cpSurface.epsBottom], [0.85, 0.28], 'clicking a sensitivity row applies that candidate');
@@ -571,7 +568,6 @@ ok($('sec-cp').querySelector('.chg-dot').hidden, 'C′ change dot cleared after 
 eq($('ctl-cp-preset').value, 'base', 'preset back to 기존 C′안');
 ui.renderResults({ thermal: realThermal, cpBase: null, cpCandidates: null, cpSurface: { ...CFG.CP_SURFACE_DEFAULT }, cpAdjusted: false });
 await settle();
-eq($('tog-series-CpBase').hidden, true, 'original C′ chart toggle hidden at the original values');
 
 // Custom site clamping
 setVal($('ctl-site'), 'custom', 'change');
